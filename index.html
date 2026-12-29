@@ -49,12 +49,16 @@ tr.void td{text-decoration:line-through;color:var(--mute)}
     <select id="type" aria-label="Type"></select>
     <select id="partner" aria-label="Paid to"><option value="owner">Paid to owner</option><option value="partner">Paid to cousin</option></select>
     <input id="desc" placeholder="Customer and details">
+    <input id="qty" type="number" min="0" step="any" placeholder="Quantity">
     <input id="amount" type="number" min="0" step="any" placeholder="Amount">
+    <input id="ucost" type="number" min="0" step="any" placeholder="Your cost per item">
     <select id="cur" aria-label="Currency"><option>USD</option><option>LBP</option></select>
     <input id="rate" type="number" min="0" placeholder="LBP for 1 USD">
     <select id="paid" aria-label="Payment"><option value="1">Paid</option><option value="0">Not paid yet</option></select>
     <button class="go" id="add">Save entry</button>
   </div>
+
+  <p id="preview"></p>
 
   <div class="row">
     <label>Month <input type="month" id="month"></label>
@@ -76,7 +80,7 @@ const KEY = "sb_publishable_TRJvf9bwi8AGBVvXs9PMiA_07rx8875";
 
 const db = supabase.createClient(URL_, KEY);
 const $ = id => document.getElementById(id);
-const NAMES = {sale:"Sale",cost:"Job cost (ink, materials)",expense:"Expense (rent, power, repair)",payout:"Share payout"};
+const NAMES = {sale:"Sale",cost:"Materials bought (stock)",expense:"Expense (rent, power, repair)",payout:"Share payout"};
 const usd = n => n.toLocaleString("en-US",{style:"currency",currency:"USD"});
 const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 let books = [], book, entries = [];
@@ -126,17 +130,28 @@ function fields(){
   $("partner").hidden = t!=="payout";
   $("paid").hidden = t!=="sale";
   $("rate").hidden = $("cur").value!=="LBP";
+  $("qty").hidden = $("ucost").hidden = t!=="sale";
+  $("amount").placeholder = t==="sale" ? "Price per item" : "Amount";
+  preview();
 }
 
+function preview(){
+  const q = +$("qty").value, price = +$("amount").value, c = +$("ucost").value, cur = $("cur").value;
+  const f = n => n.toLocaleString("en-US",{maximumFractionDigits:2}) + " " + cur;
+  $("preview").textContent = $("type").value==="sale" && q>0 && price>0
+    ? `Customer pays ${f(q*price)}, your cost ${f(q*c)}, profit ${f(q*(price-c))}` : "";
+}
+const itemCost = e => e.qty ? Math.round(e.qty*e.unit_cost*100)/100 : 0;
+
 function totals(list){
-  const s = {sale:0,cost:0,expense:0,unpaid:0,owner:0,partner:0};
+  const s = {sale:0,cost:0,expense:0,unpaid:0,item:0,owner:0,partner:0};
   list.filter(e => !e.voided).forEach(e => {
     const c = Math.round(e.amount*100);
     if(e.type==="payout") s[e.partner]+=c;
-    else { s[e.type]+=c; if(e.type==="sale" && !e.paid) s.unpaid+=c; }
+    else { s[e.type]+=c; s.item+=Math.round(itemCost(e)*100); if(e.type==="sale" && !e.paid) s.unpaid+=c; }
   });
   for(const k in s) s[k]/=100;
-  s.profit = s.sale-s.cost-s.expense;
+  s.profit = s.sale-s.item-s.expense;
   return s;
 }
 
@@ -146,7 +161,7 @@ const shown = () => entries.filter(e => !$("month").value || e.entry_date.starts
 function draw(){
   const p = totals(shown()), a = totals(entries);
   $("period").textContent = $("month").value ? "Figures for " + $("month").value : "Figures for all time";
-  $("stats").innerHTML = boxes([["Sales",p.sale],["Job costs",p.cost],["Expenses",p.expense],["Profit",p.profit],["Customers still owe",p.unpaid]]);
+  $("stats").innerHTML = boxes([["Sales",p.sale],["Cost of items sold",p.item],["Materials bought",p.cost],["Expenses",p.expense],["Profit",p.profit],["Customers still owe",p.unpaid]]);
   $("shares").hidden = book.id!=="uv";
   if(book.id==="uv"){
     const mine = a.profit*book.owner_share, his = a.profit-mine;
@@ -157,25 +172,30 @@ function draw(){
       ["Machine cost not yet paid back",Math.max(0,book.investment-a.owner)]]);
   }
   $("rows").innerHTML = shown().map(e => `<tr class="${e.voided?"void":""}">
-    <td>${e.entry_date}</td><td>${e.type==="payout" ? "Payout to "+(e.partner==="owner"?"owner":"cousin") : e.type}</td>
-    <td>${esc(e.description)}</td><td class="n ${e.type==="sale"?"":"out"}">${usd(+e.amount)}</td>
+    <td>${e.entry_date}</td><td>${e.type==="payout" ? "Payout to "+(e.partner==="owner"?"owner":"cousin") : e.type==="cost" ? "materials" : e.type}</td>
+    <td>${esc(e.description)}${e.qty ? `<br><small>${+e.qty} items at ${usd(e.amount/e.qty)}, cost ${usd(itemCost(e))}, profit ${usd(e.amount-itemCost(e))}</small>` : ""}</td><td class="n ${e.type==="sale"?"":"out"}">${usd(+e.amount)}</td>
     <td>${e.voided ? "Cancelled" : `${e.paid ? "" : `<button data-paid="${e.id}">Mark paid</button> `}<button data-void="${e.id}">Cancel</button>`}</td></tr>`).join("")
     || `<tr><td colspan="5">No entries here yet. Add the first one above.</td></tr>`;
 }
 
 $("add").onclick = async () => {
   const type = $("type").value, raw = +$("amount").value, lbp = $("cur").value==="LBP", rate = +$("rate").value;
+  const sale = type==="sale", qty = +$("qty").value, ucost = +$("ucost").value;
+  if(sale && (!(qty>0) || $("ucost").value==="" || !(ucost>=0)))
+    return fail({message:"For a sale, fill in the quantity and your cost per item."});
   let description = $("desc").value.trim();
   if(!$("date").value || !description || !(raw>0) || (lbp && !(rate>0)))
     return fail({message:"Fill in the date, details and amount (and the rate for LBP)."});
-  const amount = Math.round((lbp ? raw/rate : raw)*100)/100;
-  if(lbp) description += ` (LBP ${raw.toLocaleString("en-US")} at ${rate})`;
+  const amount = Math.round((sale ? raw*qty : raw)/(lbp ? rate : 1)*100)/100;
+  if(lbp) description += ` (LBP ${(sale ? raw*qty : raw).toLocaleString("en-US")} at ${rate})`;
   $("add").disabled = true;
   const r = await db.from("entries").insert({book:book.id, entry_date:$("date").value, type, description, amount,
+    qty: sale ? qty : null, unit_cost: sale ? Math.round(ucost/(lbp ? rate : 1)*10000)/10000 : null,
     paid: type!=="sale" || $("paid").value==="1", partner: type==="payout" ? $("partner").value : null});
   $("add").disabled = false;
   if(fail(r.error)) return;
-  $("desc").value = $("amount").value = "";
+  $("desc").value = $("amount").value = $("qty").value = $("ucost").value = "";
+  preview();
   load();
 };
 
@@ -191,14 +211,15 @@ $("rows").onclick = async ev => {
 
 $("csv").onclick = () => {
   const q = s => `"${String(s??"").replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')}"`;
-  const lines = [["date","type","details","usd","paid","paid_to","cancelled"],
-    ...shown().map(e => [e.entry_date,e.type,e.description,e.amount,e.paid,e.partner,e.voided])];
+  const lines = [["date","type","details","usd","paid","paid_to","cancelled","qty","cost_per_item"],
+    ...shown().map(e => [e.entry_date,e.type,e.description,e.amount,e.paid,e.partner,e.voided,e.qty,e.unit_cost])];
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob(["\ufeff"+lines.map(l => l.map(q).join(",")).join("\n")],{type:"text/csv"}));
   a.download = book.id+"-ledger.csv"; a.click();
 };
 
 $("type").onchange = $("cur").onchange = fields;
+$("qty").oninput = $("amount").oninput = $("ucost").oninput = preview;
 $("month").onchange = draw;
 $("all").onclick = () => { $("month").value = ""; draw(); };
 $("signin").onclick = async () => {
