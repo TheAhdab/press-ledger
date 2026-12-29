@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Press Ledger</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#f3f6f8;--card:#fff;--ink:#14213d;--mute:#5b6577;--line:#d5dde5;--cyan:#00719c;--mag:#b0175f;--on:#fff}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101827;--card:#182338;--ink:#e8eef6;--mute:#9daac0;--line:#2d3a55;--cyan:#4cc3e8;--mag:#ff6fae;--on:#101827}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 "IBM Plex Sans",system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:16px}
+h1{font-size:1.4rem;border-bottom:4px solid var(--cyan);padding-bottom:8px}
+input,select,button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:9px;min-width:0}
+button{cursor:pointer}
+.go,.tab.on{background:var(--cyan);color:var(--on);border-color:var(--cyan)}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+.row>input{flex:1 1 140px}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1px;background:var(--line);border:1px solid var(--line)}
+dl div{background:var(--card);padding:10px}
+dt{color:var(--mute);font-size:.85rem}
+dd{margin:0;font-size:1.35rem;font-weight:700;font-variant-numeric:tabular-nums}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;background:var(--card);font-size:.9rem}
+td,th{padding:8px;border-bottom:1px solid var(--line);text-align:left}
+td.n{text-align:right;white-space:nowrap}
+tr.void td{text-decoration:line-through;color:var(--mute)}
+.out{color:var(--mag)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Press Ledger</h1>
+<p id="msg" class="out" role="alert"></p>
+
+<div id="login" class="row" hidden>
+  <input id="email" type="email" placeholder="Email" autocomplete="username">
+  <input id="pass" type="password" placeholder="Password" autocomplete="current-password">
+  <button class="go" id="signin">Sign in</button>
+</div>
+
+<div id="app" hidden>
+  <div class="row"><span id="tabs" class="row" style="margin:0"></span><button id="signout">Sign out</button></div>
+
+  <div class="row">
+    <input type="date" id="date" aria-label="Date">
+    <select id="type" aria-label="Type"></select>
+    <select id="partner" aria-label="Paid to"><option value="owner">Paid to owner</option><option value="partner">Paid to cousin</option></select>
+    <input id="desc" placeholder="Customer and details">
+    <input id="amount" type="number" min="0" step="any" placeholder="Amount">
+    <select id="cur" aria-label="Currency"><option>USD</option><option>LBP</option></select>
+    <input id="rate" type="number" min="0" placeholder="LBP for 1 USD">
+    <select id="paid" aria-label="Payment"><option value="1">Paid</option><option value="0">Not paid yet</option></select>
+    <button class="go" id="add">Save entry</button>
+  </div>
+
+  <div class="row">
+    <label>Month <input type="month" id="month"></label>
+    <button id="all">Show all time</button>
+    <button id="csv">Download CSV</button>
+  </div>
+  <p id="period"></p>
+  <dl id="stats"></dl>
+  <div id="shares"><h2>Shares and machine cost, all time</h2><dl id="split"></dl></div>
+  <div class="scroll"><table><thead><tr><th>Date</th><th>Type</th><th>Details</th><th>USD</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
+</div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script>
+// Paste your two values from Supabase here. Use the PUBLISHABLE key, never the secret key.
+const URL_ = "https://xagtimuogtazpodvlgnz.supabase.co";
+const KEY = "sb_publishable_TRJvf9bwi8AGBVvXs9PMiA_07rx8875";
+
+const db = supabase.createClient(URL_, KEY);
+const $ = id => document.getElementById(id);
+const NAMES = {sale:"Sale",cost:"Job cost (ink, materials)",expense:"Expense (rent, power, repair)",payout:"Share payout"};
+const usd = n => n.toLocaleString("en-US",{style:"currency",currency:"USD"});
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let books = [], book, entries = [];
+
+const fail = e => { $("msg").textContent = e ? e.message : ""; return !!e; };
+const today = () => new Date(Date.now() - new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
+
+async function start(){
+  const {data:{session}} = await db.auth.getSession();
+  $("login").hidden = !!session; $("app").hidden = !session;
+  if(!session) return;
+  const r = await db.from("books").select().order("id",{ascending:false});
+  if(fail(r.error)) return;
+  books = r.data;
+  if(!books.length) return fail({message:"This account has no books yet. Check the emails in setup.sql."});
+  $("date").value = today(); $("month").value = today().slice(0,7);
+  open_(books[0]);
+}
+
+async function open_(b){
+  book = b; entries = []; draw();
+  $("tabs").innerHTML = "";
+  books.forEach(x => {
+    const t = document.createElement("button");
+    t.textContent = x.name; t.className = "tab" + (x===b ? " on" : "");
+    t.onclick = () => open_(x); $("tabs").append(t);
+  });
+  const types = b.id==="uv" ? Object.keys(NAMES) : ["sale","cost","expense"];
+  $("type").innerHTML = types.map(k => `<option value="${k}">${NAMES[k]}</option>`).join("");
+  fields(); await load();
+}
+
+async function load(){
+  const id = book.id, all = [];
+  for(let from=0;;from+=1000){
+    const r = await db.from("entries").select().eq("book",id)
+      .order("entry_date",{ascending:false}).order("id",{ascending:false}).range(from,from+999);
+    if(fail(r.error)) return;
+    all.push(...r.data);
+    if(r.data.length<1000) break;
+  }
+  if(book.id===id){ entries = all; draw(); }
+}
+
+function fields(){
+  const t = $("type").value;
+  $("partner").hidden = t!=="payout";
+  $("paid").hidden = t!=="sale";
+  $("rate").hidden = $("cur").value!=="LBP";
+}
+
+function totals(list){
+  const s = {sale:0,cost:0,expense:0,unpaid:0,owner:0,partner:0};
+  list.filter(e => !e.voided).forEach(e => {
+    const c = Math.round(e.amount*100);
+    if(e.type==="payout") s[e.partner]+=c;
+    else { s[e.type]+=c; if(e.type==="sale" && !e.paid) s.unpaid+=c; }
+  });
+  for(const k in s) s[k]/=100;
+  s.profit = s.sale-s.cost-s.expense;
+  return s;
+}
+
+const boxes = list => list.map(([k,v]) => `<div><dt>${k}</dt><dd class="${v<0?"out":""}">${usd(v)}</dd></div>`).join("");
+const shown = () => entries.filter(e => !$("month").value || e.entry_date.startsWith($("month").value));
+
+function draw(){
+  const p = totals(shown()), a = totals(entries);
+  $("period").textContent = $("month").value ? "Figures for " + $("month").value : "Figures for all time";
+  $("stats").innerHTML = boxes([["Sales",p.sale],["Job costs",p.cost],["Expenses",p.expense],["Profit",p.profit],["Customers still owe",p.unpaid]]);
+  $("shares").hidden = book.id!=="uv";
+  if(book.id==="uv"){
+    const mine = a.profit*book.owner_share, his = a.profit-mine;
+    $("split").innerHTML = boxes([
+      ["Owner share of profit",mine],["Paid to owner",a.owner],["Still due to owner",mine-a.owner],
+      ["Cousin share of profit",his],["Paid to cousin",a.partner],["Still due to cousin",his-a.partner],
+      ["Cash that should be in hand",a.sale-a.unpaid-a.cost-a.expense-a.owner-a.partner],
+      ["Machine cost not yet paid back",Math.max(0,book.investment-a.owner)]]);
+  }
+  $("rows").innerHTML = shown().map(e => `<tr class="${e.voided?"void":""}">
+    <td>${e.entry_date}</td><td>${e.type==="payout" ? "Payout to "+(e.partner==="owner"?"owner":"cousin") : e.type}</td>
+    <td>${esc(e.description)}</td><td class="n ${e.type==="sale"?"":"out"}">${usd(+e.amount)}</td>
+    <td>${e.voided ? "Cancelled" : `${e.paid ? "" : `<button data-paid="${e.id}">Mark paid</button> `}<button data-void="${e.id}">Cancel</button>`}</td></tr>`).join("")
+    || `<tr><td colspan="5">No entries here yet. Add the first one above.</td></tr>`;
+}
+
+$("add").onclick = async () => {
+  const type = $("type").value, raw = +$("amount").value, lbp = $("cur").value==="LBP", rate = +$("rate").value;
+  let description = $("desc").value.trim();
+  if(!$("date").value || !description || !(raw>0) || (lbp && !(rate>0)))
+    return fail({message:"Fill in the date, details and amount (and the rate for LBP)."});
+  const amount = Math.round((lbp ? raw/rate : raw)*100)/100;
+  if(lbp) description += ` (LBP ${raw.toLocaleString("en-US")} at ${rate})`;
+  $("add").disabled = true;
+  const r = await db.from("entries").insert({book:book.id, entry_date:$("date").value, type, description, amount,
+    paid: type!=="sale" || $("paid").value==="1", partner: type==="payout" ? $("partner").value : null});
+  $("add").disabled = false;
+  if(fail(r.error)) return;
+  $("desc").value = $("amount").value = "";
+  load();
+};
+
+$("rows").onclick = async ev => {
+  const {paid, void:v} = ev.target.dataset, id = paid || v;
+  if(!id) return;
+  if(v && ev.target.textContent!=="Confirm cancel"){ ev.target.textContent = "Confirm cancel"; return; }
+  const r = await db.from("entries").update(paid ? {paid:true} : {voided:true}).eq("id",id).select();
+  if(fail(r.error)) return;
+  if(!r.data.length) return fail({message:"Only the person who added this entry, or the book owner, can change it."});
+  load();
+};
+
+$("csv").onclick = () => {
+  const q = s => `"${String(s??"").replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')}"`;
+  const lines = [["date","type","details","usd","paid","paid_to","cancelled"],
+    ...shown().map(e => [e.entry_date,e.type,e.description,e.amount,e.paid,e.partner,e.voided])];
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\ufeff"+lines.map(l => l.map(q).join(",")).join("\n")],{type:"text/csv"}));
+  a.download = book.id+"-ledger.csv"; a.click();
+};
+
+$("type").onchange = $("cur").onchange = fields;
+$("month").onchange = draw;
+$("all").onclick = () => { $("month").value = ""; draw(); };
+$("signin").onclick = async () => {
+  const r = await db.auth.signInWithPassword({email:$("email").value, password:$("pass").value});
+  if(!fail(r.error)) start();
+};
+$("signout").onclick = async () => { await db.auth.signOut(); location.reload(); };
+start();
+</script>
+</body>
+</html>
